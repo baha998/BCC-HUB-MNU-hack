@@ -164,8 +164,13 @@ EXTRACTION = obj(requirements=arr(obj(
 )))
 ISSUE = dict(category=enum(KINDS), priority=enum(PRIORITIES), title=STRING, rationale=STRING,
              change=STRING, owner=STRING, question=STRING, anchors=arr(STRING))
-INDIVIDUAL = obj(reviews=arr(obj(id=STRING, issues=arr(obj(**ISSUE)))))
+LOCAL_ISSUE = {key: schema for key, schema in ISSUE.items() if key != "anchors"}
+INDIVIDUAL = obj(reviews=arr(obj(id=STRING, issues=arr(obj(**LOCAL_ISSUE)))))
 SET_REVIEW = obj(issues=arr(obj(**ISSUE, requirements=arr(STRING), scenario=STRING)))
+CONFLICTS = obj(conflicts=arr(obj(
+    first=STRING, second=STRING, scenario=STRING, first_outcome=STRING, second_outcome=STRING,
+    title=STRING, change=STRING, owner=STRING, question=STRING,
+)))
 ADJUDICATION = obj(retain=arr(STRING))
 
 
@@ -259,7 +264,7 @@ REVIEW_PROMPT = CRITERIA + """
 Проверь каждый элемент проверяемой группы. Верни одну запись на каждый id группы, в том
 числе при отсутствии дефектов (issues=[]). Основной фокус — локальная формулировка.
 Не дублируй проверку расхождений между пунктами и документами: их ищет отдельный этап.
-В anchors каждого дефекта включи хотя бы одну строку проверяемого требования.
+Оцени только формулировку по её исходным строкам. Для этого этапа ссылки будут подставлены кодом.
 Предлагай правку, не подменяя отсутствующие бизнес-решения. Береги внимание: верни только
 предметные дефекты с отличающимися причинами, максимум два на требование."""
 
@@ -275,20 +280,31 @@ SET_PROMPT = CRITERIA + """
 Отсортируй важность и верни до 10 наиболее значимых замечаний в своей области. Не добавляй общие советы."""
 
 SET_LENSES = {
-    "business": """Область: бизнес-правила и жизненный цикл. Сопоставь условия, исключения и историю
-    состояний. Пройди границу календарного периода при различных временах событий, изменение
-    настроек после срабатывания, повторные события и повторные переходы после возврата, если
-    такие механизмы есть. Для каждой пары бизнес-правило ↔ критерий выведи ожидаемый результат
-    при одном и том же наборе входных данных. Если результаты расходятся, покажи это явно.
-    Для повторного срабатывания проверь независимые правила лимита и условия сброса состояния.""",
     "api": """Область: контракты взаимодействия. Сопоставь обещания родительского документа, описание
     метода, HTTP-семантику, параметры, побочные эффекты и фактические примеры ответа.
     Для метода чтения или записи отдельно определи, меняет ли он состояние по описанию.
+    В curl -G передаёт параметры в URL при GET. Это не расхождение с методом GET.
+    Если GET по спецификации изменяет состояние, цитируй строку с методом и шаг записи.
     Проверь каждый заявленный код ошибок на наличие единого ожидаемого результата.""",
     "quality": """Область: тестируемость, NFR, данные и эксплуатация. Проверь измеримость SLA, полноту
     тестовых сценариев, обработку таймаутов и сбоев интеграции, идемпотентность, конкуренцию
     и денежные единицы. Указывай конкретный пример сбоя или невозможности написать тест.
     Оставь противоречия бизнес-правил и HTTP-контракта другим проверкам.""",
+}
+
+PROOF_PROMPT = """Найди прямые противоречия по двум разным строкам. Для каждого опиши один
+конкретный сценарий с одинаковым входом и историей. Сформулируй два несовместимых наблюдаемых
+результата, которые следуют из соответствующих строк. first и second — ID этих строк.
+Например, если один пункт выбирает дату возникновения, а другой дату обработки, задай
+сценарий, где эти даты относятся к разным периодам. Для лимитов проверь сценарий, в котором
+действие уже выполнялось, а условия для нового действия выполнились вновь после смены
+состояния. Не считай неполноту и различия в деталях прямыми противоречиями. Если различия
+объясняются явным исключением, не добавляй дефект. При отсутствии доказанных случаев верни
+пустой массив. Для каждого конфликта сформулируй название, правку ТЗ, роль владельца и вопрос."""
+
+PROOF_SCOPES = {
+    "internal": "Сопоставь правила с другими правилами, включая лимиты и смену состояния.",
+    "acceptance": "Сопоставь общие правила с примерами приёмки, в обеих строках должен быть тот же сценарий.",
 }
 
 ADJUDICATE_PROMPT = """Проверь черновые замечания по исходным строкам. Сохраняй замечание,
@@ -297,20 +313,23 @@ ADJUDICATE_PROMPT = """Проверь черновые замечания по �
 субъективные улучшения и дубли одной первопричины. Из дублей сохраняй замечание с более чёткой
 причиной и достаточными ссылками, отдавая предпочтение проверке набора при расхождении между
 разделами. Независимые дефекты с одной строкой доказательства могут сосуществовать.
-Сохрани подтверждённые расхождения даже когда решение кажется очевидным. Верни только IDs
-сохранённых замечаний. Текст замечаний и приоритеты на этом этапе не меняются."""
+Сохрани подтверждённые расхождения даже когда решение кажется очевидным. Проделай проверку
+для каждого кандидата, чтобы не потерять отдельный сценарий с двумя несовместимыми исходами.
+GET с query-параметрами и пустым телом допустим. curl -G означает GET. Разные объявленные типы
+запроса и ответа допустимы. Не требуй дополнительных метрик или функций без связи с задачей.
+Верни только IDs сохранённых замечаний. Текст замечаний и приоритеты на этом этапе не меняются."""
 
 
 def valid_anchors(ids, allowed):
-    if not ids or any(ref not in allowed for ref in ids):
-        raise ValueError("неподтверждённая ссылка на источник")
-    return sorted(set(ids))
+    refs = [ref.strip() for ref in ids]
+    invalid = [ref for ref in refs if ref not in allowed]
+    if not refs or invalid:
+        raise ValueError(f"неподтверждённая ссылка на источник {', '.join(invalid[:3])}".strip())
+    return sorted(set(refs))
 
 
-def validate_issue(issue, allowed, own=()):
+def validate_issue(issue, allowed):
     issue["anchors"] = valid_anchors(issue["anchors"], allowed)
-    if own and not set(own).intersection(issue["anchors"]):
-        raise ValueError("замечание не ссылается на проверяемое требование")
     if issue["priority"] not in PRIORITIES or issue["category"] not in KINDS:
         raise ValueError("неизвестный критерий или приоритет")
     always = ["title", "rationale", "change"]
@@ -329,7 +348,7 @@ def validated_call(client, instruction, payload, schema, validate):
         except (KeyError, TypeError, ValueError) as exc:
             if attempt == 1:
                 raise ReviewError(f"Модель дважды вернула непроверяемые данные ({exc}).") from exc
-            instruction += "\nИсправь схему: используй только переданные идентификаторы, заполни все поля."
+            instruction += f"\nИсправь ошибку проверки: {exc}. Используй переданные идентификаторы."
 
 
 def compact_catalog(requirements):
@@ -380,41 +399,74 @@ def audit(document, client, log=lambda message: None, workers=3):
                     raise ValueError("пропущенное или повторное требование")
                 for row in result["reviews"]:
                     for issue in row["issues"]:
-                        validate_issue(issue, document.anchors, expected[row["id"]]["anchors"])
+                        issue["anchors"] = expected[row["id"]]["anchors"]
+                        validate_issue(issue, document.anchors)
                 return result["reviews"]
 
-            payload = f"Проверяемая группа:\n{compact_catalog(group)}\n\nИсточник:\n{full_text}"
+            exact_refs = sorted({ref for row in group for ref in row["anchors"]})
+            projection = source_text(document.anchors[ref] for ref in exact_refs)
+            payload = f"Проверяемая группа:\n{compact_catalog(group)}\n\nИсточник:\n{projection}"
             return validated_call(client, REVIEW_PROMPT, payload, INDIVIDUAL, validate)
 
         def review_set(lens):
-            scoped_catalog, scoped_source = list(catalog.values()), document.anchors
-            if lens == "business":
-                business = [req for req in scoped_catalog if req["type"] in {"functional", "acceptance"}]
-                if business:
-                    refs = {ref for req in business for ref in req["anchors"]}
-                    sections = {document.anchors[ref].section for ref in refs} - {""}
-                    scoped_catalog = business
-                    scoped_source = {ref: anchor for ref, anchor in document.anchors.items()
-                                     if ref in refs or anchor.section in sections}
-            scoped_ids = {req["id"] for req in scoped_catalog}
-
             def validate(result):
                 for issue in result["issues"]:
-                    validate_issue(issue, scoped_source)
+                    validate_issue(issue, document.anchors)
                     if issue["category"] == "contradiction" and len(issue["anchors"]) < 2:
                         raise ValueError("противоречие требует двух фрагментов")
-                    if any(req_id not in scoped_ids for req_id in issue["requirements"]):
+                    if any(req_id not in catalog for req_id in issue["requirements"]):
                         raise ValueError("неизвестный идентификатор требования")
                     issue["requirements"] = sorted(set(issue["requirements"]))
                 return result["issues"]
 
-            payload = f"Реестр:\n{compact_catalog(scoped_catalog)}\n\n"
-            payload += f"Источник:\n{source_text(scoped_source.values())}"
+            payload = f"Реестр:\n{compact_catalog(catalog.values())}\n\nИсточник:\n{full_text}"
             return validated_call(client, SET_PROMPT + "\n" + SET_LENSES[lens], payload, SET_REVIEW, validate)
+
+        def compare_business(scope):
+            business = [req for req in catalog.values() if req["type"] == "functional"]
+            acceptance = [req for req in catalog.values() if req["type"] == "acceptance"]
+            if not business or (scope == "acceptance" and not acceptance):
+                return []
+            rules = {ref for req in business for ref in req["anchors"]}
+            examples = {ref for req in acceptance for ref in req["anchors"]}
+            allowed = rules | examples if scope == "acceptance" else rules
+
+            def validate(result):
+                issues = []
+                for proof in result["conflicts"]:
+                    first = proof["first"].strip()
+                    second = proof["second"].strip()
+                    refs = valid_anchors([first, second], allowed)
+                    start = proof["scenario"].strip()
+                    left = proof["first_outcome"].strip()
+                    right = proof["second_outcome"].strip()
+                    if len(refs) < 2 or not start or not left or not right or left.casefold() == right.casefold():
+                        raise ValueError("нужны два разных исхода для одного сценария")
+                    if scope == "acceptance" and (not examples.intersection(refs) or not rules.intersection(refs)):
+                        raise ValueError("нужна пара из правила и критерия приёмки")
+                    linked = [req["id"] for req in catalog.values() if set(req["anchors"]).intersection(refs)]
+                    issue = dict(
+                        category="contradiction", priority="P0", title=proof["title"],
+                        rationale=f"{start.rstrip('.')}. "
+                                  f"По {first} — {left.rstrip('.')}, по {second} — {right.rstrip('.')}.",
+                        change=proof["change"], owner=proof["owner"], question=proof["question"],
+                        anchors=refs, requirements=linked,
+                        scenario=f"{start.rstrip('.')} → проверить, какой из двух исходов закреплён в ТЗ.",
+                    )
+                    issues.append(validate_issue(issue, document.anchors))
+                return issues
+
+            payload = "Правила:\n" + source_text(document.anchors[ref] for ref in sorted(rules))
+            if scope == "acceptance":
+                payload += "\n\nПриёмочные примеры:\n" + source_text(
+                    document.anchors[ref] for ref in sorted(examples)
+                )
+            return validated_call(client, PROOF_PROMPT + "\n" + PROOF_SCOPES[scope], payload, CONFLICTS, validate)
 
         grouped = list(make_batches(catalog.values(), 12, lambda row: 1))
         log("3/4 · Сопоставляю бизнес-правила, контракты и приёмку")
-        whole_reviews = [pool.submit(review_set, lens) for lens in SET_LENSES]
+        whole_reviews = [pool.submit(compare_business, scope) for scope in PROOF_SCOPES]
+        whole_reviews.extend(pool.submit(review_set, lens) for lens in SET_LENSES)
         reviews = [row for batch in pool.map(review_group, grouped) for row in batch]
         issues = [dict(issue, scope="set") for future in whole_reviews for issue in future.result()]
 

@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from engine import ADJUDICATION, EXTRACTION, INDIVIDUAL, ReviewError, audit, read_document
+from engine import ADJUDICATION, CONFLICTS, EXTRACTION, INDIVIDUAL, ReviewError, audit, read_document
 from report import render_html
 
 
@@ -24,6 +24,8 @@ class Client:
             return {"reviews": [] if self.omitted else [{"id": "R-001", "issues": []}]}
         if schema == ADJUDICATION:
             return {"retain": ["C001"]}
+        if schema == CONFLICTS:
+            return {"conflicts": []}
         return {"issues": [
             {"category": "contradiction", "priority": "P0", "title": "Порог меняется",
              "rationale": "Разные границы", "change": "Уточнить границу", "owner": "Владелец",
